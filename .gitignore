@@ -1,0 +1,5 @@
+# generated output (regenerates every ~15 min)
+etf_dashboard.html
+venv/
+__pycache__/
+*.pyc
