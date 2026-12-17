@@ -50,6 +50,9 @@ US_MARKET_HOLIDAYS = {
     "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
 }
 
+# Days NYSE closes at 1:00 PM ET.
+US_MARKET_EARLY_CLOSES = {"2026-11-27", "2026-12-24", "2027-11-26"}
+
 # ---------------------------------------------------------------------------
 # EDIT ME: your ETF panel. (SYMBOL, "label"). Group keys are section headers.
 # ---------------------------------------------------------------------------
@@ -123,10 +126,24 @@ def _series(df, sym):
         return []
 
 
-def _prev_close(daily, sym, today):
-    """Prior-session close: the last COMPLETED daily bar, excluding today's
-    (still-forming) bar if Yahoo has already added it. This is what % change
-    must compare against -- comparing to an older bar inflates the move."""
+def _session_date(intr, sym):
+    """New York date of the session being shown (the latest intraday bar).
+
+    On weekends, holidays and before the open this is the last trading day,
+    not today."""
+    try:
+        ts = intr[sym]["Close"].dropna().index[-1]
+    except Exception:  # noqa: BLE001
+        return None
+    if ET and ts.tzinfo is not None:
+        ts = ts.tz_convert(ET)
+    return ts.date()
+
+
+def _prev_close(daily, sym, session):
+    """Close of the last daily bar BEFORE the session being shown.
+
+    If there is no intraday data, treat the newest daily bar as the session."""
     if daily is None:
         return None
     try:
@@ -135,12 +152,10 @@ def _prev_close(daily, sym, today):
         return None
     if closes.empty:
         return None
-    completed = closes[[ts.date() != today for ts in closes.index]]
-    use = completed if not completed.empty else closes
-    try:
-        return float(use.iloc[-1])
-    except Exception:  # noqa: BLE001
-        return None
+    if session is None:
+        session = closes.index[-1].date()
+    earlier = closes[[ts.date() < session for ts in closes.index]]
+    return float(earlier.iloc[-1]) if not earlier.empty else None
 
 
 def fetch_quotes(symbols):
@@ -150,7 +165,6 @@ def fetch_quotes(symbols):
     prior-session close. A failed download degrades to empty data rather than
     raising, so the page still renders.
     """
-    today = (datetime.now(ET) if ET else datetime.now()).date()
     try:
         intr = yf.download(symbols, period="1d", interval=INTRADAY_INTERVAL,
                            group_by="ticker", threads=True, progress=False, auto_adjust=False)
@@ -166,7 +180,7 @@ def fetch_quotes(symbols):
     out = {}
     for s in symbols:
         rec = {"last": None, "prev": None, "pct": None, "series": []}
-        rec["prev"] = _prev_close(daily, s, today)
+        rec["prev"] = _prev_close(daily, s, _session_date(intr, s))
         dc = _series(daily, s) if daily is not None else []
         if dc:
             rec["last"] = dc[-1]
@@ -280,8 +294,9 @@ def build_html(q):
     if ET:
         wd = now.weekday()
         mins = now.hour * 60 + now.minute
-        is_holiday = now.strftime("%Y-%m-%d") in US_MARKET_HOLIDAYS
-        open_now = wd < 5 and not is_holiday and (9 * 60 + 30) <= mins < (16 * 60)
+        day = now.strftime("%Y-%m-%d")
+        close = 13 * 60 if day in US_MARKET_EARLY_CLOSES else 16 * 60
+        open_now = wd < 5 and day not in US_MARKET_HOLIDAYS and (9 * 60 + 30) <= mins < close
     dot = ("#16a34a", "OPEN") if open_now else ("#9ca3af", "CLOSED")
 
     sections = []
@@ -377,8 +392,11 @@ def write_atomic(path, text):
 
 def refresh_once(symbols):
     q = fetch_quotes(symbols)
-    write_atomic(OUT_HTML, build_html(q))
     got = sum(1 for s in symbols if q.get(s, {}).get("pct") is not None)
+    if not got and os.path.exists(OUT_HTML):
+        print("  ! no quotes returned; keeping the last good page")
+        return
+    write_atomic(OUT_HTML, build_html(q))
     spk = sum(1 for s in symbols if q.get(s, {}).get("series"))
     stamp = datetime.now(ET).strftime("%H:%M:%S") if ET else datetime.now().strftime("%H:%M:%S")
     print(f"[{stamp}] wrote {OUT_HTML}  ({got}/{len(symbols)} quotes, {spk} sparklines)")

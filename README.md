@@ -13,12 +13,9 @@ e.g. "small-cap leading", "cyclicals leading", "chips leading software".
 Data is Yahoo Finance via `yfinance` (~15 min delayed; intraday 5-min bars for the
 sparklines). Built for glance / rotation review, **not** live trading.
 
-## Screenshot
+![ETF Rotation Board with sample data](screenshot.png)
 
-_The board is a visual tool, so a screenshot is the clearest intro. Add
-`screenshot.png` (a capture of the running board) to the repo, then uncomment:_
-
-<!-- ![ETF Rotation Board](screenshot.png) -->
+*Sample data, not real prices.*
 
 ## Run it
 
@@ -26,6 +23,7 @@ Double-click **`run_dashboard.bat`**, or:
 
 ```bash
 cd etf-rotation-board
+pip install yfinance
 python etf_dashboard.py --open      # loop every 60s, open browser once
 ```
 
@@ -77,7 +75,8 @@ both legs are in your panel, reading `A% − B%`. Add your own pairs there.
 
 ## Notes / limits
 
-- **~15-min delayed.** % = latest intraday print vs the prior daily close. The
+- **~15-min delayed.** % = latest intraday print vs the prior daily close. On
+  weekends, holidays and before the open, the board shows the last session. The
   sparkline is today's intraday path (5-min bars); the dashed line is the prior
   close. Change `INTRADAY_INTERVAL` (e.g. `"1m"`, `"2m"`) for finer/coarser lines.
 - **Two batched calls** (intraday path + prior close) fetch all 42 tickers in
