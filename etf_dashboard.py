@@ -40,6 +40,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT_HTML = os.path.join(HERE, "etf_dashboard.html")
 REFRESH_SECONDS = 60
 INTRADAY_INTERVAL = "5m"   # sparkline resolution: "1m","2m","5m"...
+ROTATION_FLAT_THRESHOLD = 0.10  # |A% - B%| below this reads "flat", not a signal
+
+# NYSE full-day market holidays (YYYY-MM-DD, observed). Update as years roll on.
+US_MARKET_HOLIDAYS = {
+    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25",
+    "2026-06-19", "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
+    "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31",
+    "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
+}
 
 # ---------------------------------------------------------------------------
 # EDIT ME: your ETF panel. (SYMBOL, "label"). Group keys are section headers.
@@ -114,25 +123,54 @@ def _series(df, sym):
         return []
 
 
+def _prev_close(daily, sym, today):
+    """Prior-session close: the last COMPLETED daily bar, excluding today's
+    (still-forming) bar if Yahoo has already added it. This is what % change
+    must compare against -- comparing to an older bar inflates the move."""
+    if daily is None:
+        return None
+    try:
+        closes = daily[sym]["Close"].dropna()
+    except Exception:  # noqa: BLE001
+        return None
+    if closes.empty:
+        return None
+    completed = closes[[ts.date() != today for ts in closes.index]]
+    use = completed if not completed.empty else closes
+    try:
+        return float(use.iloc[-1])
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def fetch_quotes(symbols):
     """Two batched downloads -> {sym: {'last','prev','pct','series'}}.
 
-    intraday 5-min closes give the sparkline path; 2-day daily gives prior close.
+    intraday 5-min closes give the sparkline path; the daily pull gives the
+    prior-session close. A failed download degrades to empty data rather than
+    raising, so the page still renders.
     """
-    intr = yf.download(symbols, period="1d", interval=INTRADAY_INTERVAL,
-                       group_by="ticker", threads=True, progress=False, auto_adjust=False)
-    daily = yf.download(symbols, period="2d", interval="1d",
-                        group_by="ticker", threads=True, progress=False, auto_adjust=False)
+    today = (datetime.now(ET) if ET else datetime.now()).date()
+    try:
+        intr = yf.download(symbols, period="1d", interval=INTRADAY_INTERVAL,
+                           group_by="ticker", threads=True, progress=False, auto_adjust=False)
+    except Exception as e:  # noqa: BLE001
+        print(f"  ! intraday download failed: {e}")
+        intr = None
+    try:
+        daily = yf.download(symbols, period="5d", interval="1d",
+                            group_by="ticker", threads=True, progress=False, auto_adjust=False)
+    except Exception as e:  # noqa: BLE001
+        print(f"  ! daily download failed: {e}")
+        daily = None
     out = {}
     for s in symbols:
         rec = {"last": None, "prev": None, "pct": None, "series": []}
-        dc = _series(daily, s)
-        if len(dc) >= 2:
-            rec["prev"] = dc[-2]
+        rec["prev"] = _prev_close(daily, s, today)
+        dc = _series(daily, s) if daily is not None else []
+        if dc:
             rec["last"] = dc[-1]
-        elif len(dc) == 1:
-            rec["last"] = dc[-1]
-        path = _series(intr, s)
+        path = _series(intr, s) if intr is not None else []
         rec["series"] = path
         if path:
             rec["last"] = path[-1]  # freshest intraday print
@@ -202,8 +240,12 @@ def build_rotation_read(q):
         if not qa or not qb or qa["pct"] is None or qb["pct"] is None:
             continue
         spread = qa["pct"] - qb["pct"]
-        lead = a_text if spread >= 0 else b_text
-        cls = "up" if spread >= 0 else "down"
+        if abs(spread) < ROTATION_FLAT_THRESHOLD:
+            lead, cls = "flat", "flat"   # too small to read as rotation
+        elif spread >= 0:
+            lead, cls = a_text, "up"
+        else:
+            lead, cls = b_text, "down"
         items.append(
             f'<div class="spread"><span class="sp-label">{label}</span>'
             f'<span class="sp-read {cls}">{lead}</span>'
@@ -238,7 +280,8 @@ def build_html(q):
     if ET:
         wd = now.weekday()
         mins = now.hour * 60 + now.minute
-        open_now = wd < 5 and (9 * 60 + 30) <= mins < (16 * 60)
+        is_holiday = now.strftime("%Y-%m-%d") in US_MARKET_HOLIDAYS
+        open_now = wd < 5 and not is_holiday and (9 * 60 + 30) <= mins < (16 * 60)
     dot = ("#16a34a", "OPEN") if open_now else ("#9ca3af", "CLOSED")
 
     sections = []
@@ -273,7 +316,7 @@ def build_html(q):
   .spread {{ display:flex; align-items:center; gap:12px; padding:3px 0; font-size:14px; flex-wrap:wrap; }}
   .sp-label {{ width:190px; color:#cbd5e1; font-weight:600; }}
   .sp-read {{ width:230px; font-weight:700; }}
-  .sp-read.up {{ color:#4ade80; }} .sp-read.down {{ color:#f87171; }}
+  .sp-read.up {{ color:#4ade80; }} .sp-read.down {{ color:#f87171; }} .sp-read.flat {{ color:#9ca3af; }}
   .sp-num {{ color:#9ca3af; font-size:13px; font-variant-numeric:tabular-nums; }}
   section {{ margin-bottom:16px; }}
   section h3 {{ font-size:12px; text-transform:uppercase; letter-spacing:1px;
@@ -296,8 +339,18 @@ def build_html(q):
   @media (prefers-color-scheme: light) {{
     body {{ background:#f8fafc; color:#0f172a; }}
     header {{ border-color:#e2e8f0; }}
+    .stamp, .status {{ color:#475569; }}
     .rotation {{ background:#fff; border-color:#e2e8f0; }}
+    .rotation h2 {{ color:#475569; }}
+    .sp-label {{ color:#1e293b; }}
+    .sp-num {{ color:#475569; }}
+    .sp-read.up {{ color:#15803d; }} .sp-read.down {{ color:#b91c1c; }} .sp-read.flat {{ color:#475569; }}
+    section h3 {{ color:#475569; }}
     .tile {{ background:#fff; border-color:#e2e8f0; }}
+    .tile .sym {{ color:#0f172a; }}
+    .tile.up .pct {{ color:#15803d; }} .tile.down .pct {{ color:#b91c1c; }}
+    .tile .lbl, .tile .price {{ color:#475569; }}
+    footer {{ color:#64748b; }}
   }}
 </style>
 </head>
@@ -344,7 +397,10 @@ def main():
     symbols = all_symbols()
     print(f"ETF dashboard: {len(symbols)} tickers, refresh {REFRESH_SECONDS}s -> {OUT_HTML}")
 
-    refresh_once(symbols)
+    try:
+        refresh_once(symbols)
+    except Exception as e:  # noqa: BLE001
+        print(f"  ! initial refresh failed: {e}")
     if args.open:
         webbrowser.open("file:///" + OUT_HTML.replace("\\", "/"))
     if args.once:

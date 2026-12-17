@@ -13,12 +13,19 @@ e.g. "small-cap leading", "cyclicals leading", "chips leading software".
 Data is Yahoo Finance via `yfinance` (~15 min delayed; intraday 5-min bars for the
 sparklines). Built for glance / rotation review, **not** live trading.
 
+## Screenshot
+
+_The board is a visual tool, so a screenshot is the clearest intro. Add
+`screenshot.png` (a capture of the running board) to the repo, then uncomment:_
+
+<!-- ![ETF Rotation Board](screenshot.png) -->
+
 ## Run it
 
 Double-click **`run_dashboard.bat`**, or:
 
 ```bash
-cd etf-dashboard
+cd etf-rotation-board
 python etf_dashboard.py --open      # loop every 60s, open browser once
 ```
 
@@ -34,12 +41,18 @@ Flags:
 | `--interval 30` | change refresh cadence (seconds; min 10) |
 | `--open` | open the HTML in your browser after the first write |
 
-## Auto-start at login
+## Optional: auto-start at login (Windows)
 
-A Windows Task Scheduler task named **`ETF Rotation Board`** launches the board
-~30s after you log in: it runs `pythonw etf_dashboard.py --open` (hidden
-background refresher + opens your browser). Battery-safe, no admin needed, runs
-only while you're logged in.
+This repo does **not** install anything automatically. If you want the board to
+launch itself after you log in, create a Task Scheduler task yourself (no admin
+needed, runs only while you're logged in) — point it at your copy's path:
+
+```bat
+schtasks /Create /TN "ETF Rotation Board" /SC ONLOGON /DELAY 0000:30 ^
+  /TR "pythonw C:\path\to\etf-rotation-board\etf_dashboard.py --open" /F
+```
+
+Once created, you can manage it:
 
 | To... | Do this |
 |-------|---------|
@@ -49,9 +62,8 @@ only while you're logged in.
 | Run it right now | `schtasks /Run /TN "ETF Rotation Board"` |
 | Remove it entirely | `schtasks /Delete /TN "ETF Rotation Board" /F` |
 
-Don't want a browser tab opening every login? Edit the task's action to drop the
-`--open` flag (it'll still refresh `etf_dashboard.html` silently; open the file
-yourself when you want it).
+Don't want a browser tab opening every login? Drop the `--open` flag from the
+task's action (it'll still refresh `etf_dashboard.html` silently).
 
 ## Make it yours
 
