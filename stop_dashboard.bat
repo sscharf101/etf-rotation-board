@@ -1,8 +1,8 @@
 @echo off
-REM Stops the background ETF dashboard refresher (the hidden pythonw loop).
-REM The auto-start task will start it again at your next login.
-powershell -NoProfile -Command ^
-  "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'pythonw.exe' -and $_.CommandLine -match 'etf_dashboard.py' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force; Write-Host ('stopped pid ' + $_.ProcessId) }; if (-not $?) { Write-Host 'nothing to stop' }"
+REM Stops the background ETF dashboard refresher GRACEFULLY (force only if it
+REM ignores the request for ~10s). A clean exit lets yfinance close its cache,
+REM which a force-kill can corrupt. See stop_dashboard.ps1 for the logic.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0stop_dashboard.ps1"
 echo.
 echo Done. (Auto-start will relaunch it at next login. To disable auto-start,
 echo  run: schtasks /Change /TN "ETF Rotation Board" /DISABLE )

@@ -1,5 +1,8 @@
 # generated output (regenerates every ~15 min)
 etf_dashboard.html
+# runtime files (daemon pid + stop request)
+etf_dashboard.pid
+etf_dashboard.stop
 venv/
 __pycache__/
 *.pyc

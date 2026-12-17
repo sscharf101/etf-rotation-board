@@ -24,6 +24,7 @@ Usage:
 import os
 import sys
 import time
+import atexit
 import argparse
 import webbrowser
 from datetime import datetime
@@ -38,6 +39,8 @@ import yfinance as yf
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT_HTML = os.path.join(HERE, "etf_dashboard.html")
+STOP_FILE = os.path.join(HERE, "etf_dashboard.stop")  # stop_dashboard asks us to quit by creating this
+PID_FILE = os.path.join(HERE, "etf_dashboard.pid")    # our pid, so the stopper can confirm/force exit
 REFRESH_SECONDS = 60
 INTRADAY_INTERVAL = "5m"   # sparkline resolution: "1m","2m","5m"...
 ROTATION_FLAT_THRESHOLD = 0.10  # |A% - B%| below this reads "flat", not a signal
@@ -402,6 +405,27 @@ def refresh_once(symbols):
     print(f"[{stamp}] wrote {OUT_HTML}  ({got}/{len(symbols)} quotes, {spk} sparklines)")
 
 
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _cleanup_runtime_files():
+    _remove_quietly(PID_FILE)
+    _remove_quietly(STOP_FILE)
+
+
+def _interruptible_wait(seconds):
+    """Sleep in 1s steps, returning True early if a stop was requested."""
+    for _ in range(max(1, int(seconds))):
+        if os.path.exists(STOP_FILE):
+            return True
+        time.sleep(1)
+    return os.path.exists(STOP_FILE)
+
+
 def main():
     global REFRESH_SECONDS
     ap = argparse.ArgumentParser(description="Daily ETF rotation dashboard")
@@ -415,6 +439,17 @@ def main():
     symbols = all_symbols()
     print(f"ETF dashboard: {len(symbols)} tickers, refresh {REFRESH_SECONDS}s -> {OUT_HTML}")
 
+    # Daemon mode: clear any stale stop request so a fresh start isn't killed by
+    # a leftover file, then record our pid so stop_dashboard can confirm/force.
+    if not args.once:
+        _remove_quietly(STOP_FILE)
+        try:
+            with open(PID_FILE, "w") as fh:
+                fh.write(str(os.getpid()))
+        except OSError:
+            pass
+        atexit.register(_cleanup_runtime_files)
+
     try:
         refresh_once(symbols)
     except Exception as e:  # noqa: BLE001
@@ -424,13 +459,18 @@ def main():
     if args.once:
         return
 
+    # A stop request exits within ~1s between refreshes (and after the current
+    # refresh finishes mid-cycle), letting yfinance close its cache cleanly --
+    # a force-kill mid-write can corrupt that cache.
     try:
         while True:
-            time.sleep(REFRESH_SECONDS)
+            if _interruptible_wait(REFRESH_SECONDS):
+                break
             try:
                 refresh_once(symbols)
             except Exception as e:  # noqa: BLE001
                 print(f"  ! refresh failed: {e}")
+        print("\nstop requested -- exiting cleanly.")
     except KeyboardInterrupt:
         print("\nstopped.")
 
