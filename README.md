@@ -73,6 +73,21 @@ The **Rotation read** spreads live in the `SPREADS` list. Each is
 `(label, LEG_A, LEG_B, "A-leading text", "B-leading text")` and renders only when
 both legs are in your panel, reading `A% − B%`. Add your own pairs there.
 
+## Does leadership persist?
+
+I tested whether the side leading each pair today still leads the next trading
+day, using three years of daily closes (Dec 2023 to Dec 2026, about 500–680 days
+per pair after excluding flat days). All seven pairs landed between 46% and 51%,
+which is no better than a coin flip. One pair, software vs. semis, came in at
+46%, but with seven pairs tested at once that's likely chance, and it went back
+to 51% in the most recent year. Pairs that share SPY or SMH aren't independent
+tests.
+
+Conclusion: at a one-day horizon, today's leader says almost nothing about
+tomorrow's. The board describes the day; it doesn't predict the next one.
+
+To rerun: `python rotation_backfill.py`, then `python rotation_persistence.py`.
+
 ## Notes / limits
 
 - **~15-min delayed.** % = latest intraday print vs the prior daily close. On

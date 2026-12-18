@@ -43,7 +43,7 @@ OUT_HTML = os.path.join(HERE, "etf_dashboard.html")
 STOP_FILE = os.path.join(HERE, "etf_dashboard.stop")  # stop_dashboard asks us to quit by creating this
 PID_FILE = os.path.join(HERE, "etf_dashboard.pid")    # our pid, so the stopper can confirm/force exit
 ROTATION_CSV = os.path.join(HERE, "rotation_history.csv")  # daily closing reads (spreads + labels only)
-ROTATION_FIELDS = ["date", "pair", "leg_a", "leg_b", "spread", "lead"]
+ROTATION_FIELDS = ["date", "pair", "leg_a", "leg_b", "spread", "lead", "captured_at", "source"]
 REFRESH_SECONDS = 60
 INTRADAY_INTERVAL = "5m"   # sparkline resolution: "1m","2m","5m"...
 ROTATION_FLAT_THRESHOLD = 0.10  # |A% - B%| below this reads "flat", not a signal
@@ -253,6 +253,32 @@ def fmt_price(p):
     return "--" if p is None else f"{p:,.2f}"
 
 
+def _lead_for(spread, a, b):
+    """Leading ticker for a spread (A% - B%), or 'flat' inside the dead-zone."""
+    if abs(spread) < ROTATION_FLAT_THRESHOLD:
+        return "flat"
+    return a if spread >= 0 else b
+
+
+def _close_minute(day):
+    """Minute-of-day the NYSE regular session ends on `day` (YYYY-MM-DD)."""
+    return 13 * 60 if day in US_MARKET_EARLY_CLOSES else 16 * 60
+
+
+def _spread_rows_from_pct(pct_by_ticker):
+    """Rotation rows from a {ticker: day-%-change} map (used for daily-close
+    reconcile and the backfill). Same pairs and flat threshold as the live read."""
+    rows = []
+    for label, a, b, _a_text, _b_text in SPREADS:
+        pa, pb = pct_by_ticker.get(a), pct_by_ticker.get(b)
+        if pa is None or pb is None:
+            continue
+        spread = pa - pb
+        rows.append({"label": label, "a": a, "b": b,
+                     "spread": spread, "lead": _lead_for(spread, a, b)})
+    return rows
+
+
 def rotation_rows(q):
     """Structured closing-read rows -- one per spread that has data.
 
@@ -265,12 +291,13 @@ def rotation_rows(q):
         if not qa or not qb or qa["pct"] is None or qb["pct"] is None:
             continue
         spread = qa["pct"] - qb["pct"]
-        if abs(spread) < ROTATION_FLAT_THRESHOLD:
-            lead, cls, text = "flat", "flat", "flat"   # too small to read as rotation
-        elif spread >= 0:
-            lead, cls, text = a, "up", a_text
+        lead = _lead_for(spread, a, b)
+        if lead == "flat":
+            cls, text = "flat", "flat"
+        elif lead == a:
+            cls, text = "up", a_text
         else:
-            lead, cls, text = b, "down", b_text
+            cls, text = "down", b_text
         rows.append({"label": label, "a": a, "b": b, "spread": spread,
                      "lead": lead, "cls": cls, "text": text})
     return rows
@@ -295,34 +322,20 @@ def _is_trading_day(now):
     return now.weekday() < 5 and now.strftime("%Y-%m-%d") not in US_MARKET_HOLIDAYS
 
 
-def record_rotation_history(q):
-    """Upsert today's CLOSING rotation reads into ROTATION_CSV: one row per pair
-    per trading day (date, pair, legs, spread, leading ticker). Called on each
-    refresh on trading days, so the row settles at the day's closing read.
-    Stores only spreads and leader labels -- never Yahoo price data."""
-    now = datetime.now(ET) if ET else datetime.now()
-    if not _is_trading_day(now):
-        return
-    rows = rotation_rows(q)
-    if not rows:
-        return
-    today = now.strftime("%Y-%m-%d")
-    todays = {
-        r["label"]: {"date": today, "pair": r["label"], "leg_a": r["a"],
-                     "leg_b": r["b"], "spread": f'{r["spread"]:.4f}', "lead": r["lead"]}
-        for r in rows
-    }
-    # keep every earlier row; drop today's rows for the pairs we're rewriting
+def _write_rotation(updates):
+    """Upsert rows into ROTATION_CSV keyed by (date, pair). `updates` maps
+    (date, pair) -> row dict. Existing rows for those keys are replaced; all
+    other rows are kept. Written atomically."""
     kept = []
     if os.path.exists(ROTATION_CSV):
         try:
             with open(ROTATION_CSV, newline="", encoding="utf-8") as fh:
                 for row in csv.DictReader(fh):
-                    if not (row.get("date") == today and row.get("pair") in todays):
+                    if (row.get("date"), row.get("pair")) not in updates:
                         kept.append(row)
         except Exception:  # noqa: BLE001
             kept = []
-    kept.extend(todays.values())
+    kept.extend(updates.values())
     tmp = ROTATION_CSV + ".tmp"
     with open(tmp, "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=ROTATION_FIELDS)
@@ -330,6 +343,89 @@ def record_rotation_history(q):
         for row in kept:
             w.writerow({k: row.get(k, "") for k in ROTATION_FIELDS})
     os.replace(tmp, ROTATION_CSV)
+
+
+def record_rotation_history(q):
+    """Upsert today's rotation reads into ROTATION_CSV: one row per pair per
+    trading day, stamped with capture time. A row only counts as THE CLOSE when
+    captured at/after the session close (1 PM on early-close days) -- marked
+    source='live@close'; earlier captures are 'live@intraday' and get replaced
+    by the real close once it's captured (or filled from daily data on startup).
+    Stores only spreads and leader labels -- never Yahoo price data."""
+    now = datetime.now(ET) if ET else datetime.now()
+    if not _is_trading_day(now):
+        return
+    rows = rotation_rows(q)
+    if not rows:
+        return
+    day = now.strftime("%Y-%m-%d")
+    mins = now.hour * 60 + now.minute
+    source = "live@close" if mins >= _close_minute(day) else "live@intraday"
+    captured = now.strftime("%Y-%m-%d %H:%M")
+    updates = {
+        (day, r["label"]): {
+            "date": day, "pair": r["label"], "leg_a": r["a"], "leg_b": r["b"],
+            "spread": f'{r["spread"]:.4f}', "lead": r["lead"],
+            "captured_at": captured, "source": source,
+        }
+        for r in rows
+    }
+    _write_rotation(updates)
+
+
+def reconcile_rotation_from_daily(lookback_days=14):
+    """Fill the real close for recent PAST trading days that never got a
+    post-close live capture, using Yahoo daily closes. Leaves 'live@close' rows
+    untouched; fills the rest as 'daily@close'. Stores only spreads + leads."""
+    now = datetime.now(ET) if ET else datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    tickers = sorted({t for _, a, b, _, _ in SPREADS for t in (a, b)})
+    try:
+        import pandas as pd
+        data = yf.download(tickers, period="2mo", interval="1d",
+                           group_by="ticker", progress=False, auto_adjust=False)
+    except Exception as e:  # noqa: BLE001
+        print(f"  ! rotation reconcile skipped: {e}")
+        return
+    closes = {}
+    for t in tickers:
+        try:
+            s = data[t]["Close"].dropna()
+            if not s.empty:
+                closes[t] = s
+        except Exception:  # noqa: BLE001
+            pass
+    if not closes:
+        return
+    pct = pd.DataFrame(closes).sort_index().pct_change() * 100.0
+    protected = set()
+    if os.path.exists(ROTATION_CSV):
+        try:
+            with open(ROTATION_CSV, newline="", encoding="utf-8") as fh:
+                for row in csv.DictReader(fh):
+                    if row.get("source") == "live@close":
+                        protected.add((row.get("date"), row.get("pair")))
+        except Exception:  # noqa: BLE001
+            pass
+    updates = {}
+    for ts in list(pct.index)[-lookback_days:]:
+        day = ts.strftime("%Y-%m-%d")
+        if day >= today:            # today isn't closed yet; leave it to the live path
+            continue
+        prow = pct.loc[ts]
+        pct_by = {t: (None if pd.isna(prow.get(t)) else float(prow.get(t))) for t in tickers}
+        for r in _spread_rows_from_pct(pct_by):
+            key = (day, r["label"])
+            if key in protected:
+                continue
+            updates[key] = {
+                "date": day, "pair": r["label"], "leg_a": r["a"], "leg_b": r["b"],
+                "spread": f'{r["spread"]:.4f}', "lead": r["lead"],
+                "captured_at": "", "source": "daily@close",
+            }
+    if updates:
+        _write_rotation(updates)
+        print(f"  rotation: filled {len(updates)} daily-close row(s) for unsettled days")
 
 
 def build_tile(sym, label, rec):
@@ -512,6 +608,11 @@ def main():
         except OSError:
             pass
         atexit.register(_cleanup_runtime_files)
+        # Fill the true close for any recent day we missed at the bell.
+        try:
+            reconcile_rotation_from_daily()
+        except Exception as e:  # noqa: BLE001
+            print(f"  ! rotation reconcile skipped: {e}")
 
     try:
         refresh_once(symbols)

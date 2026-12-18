@@ -6,6 +6,8 @@ etf_dashboard.stop
 # accumulating local data log (the only copy -- not regenerable; back it up)
 rotation_history.csv
 rotation_history.csv.tmp
+# backfilled daily closing reads (derived from Yahoo prices; regenerable)
+rotation_backfill.csv
 venv/
 __pycache__/
 *.pyc

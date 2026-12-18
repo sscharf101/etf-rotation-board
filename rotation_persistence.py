@@ -1,57 +1,76 @@
 #!/usr/bin/env python3
 """rotation_persistence.py  --  does today's rotation leader still lead tomorrow?
 
-Reads rotation_history.csv (written by etf_dashboard.py: one row per pair per
-trading day, columns date,pair,leg_a,leg_b,spread,lead). For each pair it walks
-consecutive recorded trading days and asks: when a side led on day N (not flat),
-did the SAME side still lead on the next recorded day? Prints the hit rate and
-the sample size.
+Reads a rotation CSV (rotation_history.csv from the live board, or
+rotation_backfill.csv from rotation_backfill.py; columns date,pair,leg_a,leg_b,
+spread,lead[,captured_at,source]). For each pair it asks: when a side led on a
+trading day (not flat), did the SAME side still lead the NEXT trading day?
 
-Flat days (no clear leader) are not counted, on either end of a transition.
+Only consecutive trading days count -- a jump of more than a long weekend
+(> MAX_GAP_DAYS calendar days) is treated as a gap and skipped, so missed days
+don't create fake day-to-day pairs. Flat days don't count on either end. Rows
+still marked 'live@intraday' (captured before the close) are ignored.
 
-    python rotation_persistence.py            # read ./rotation_history.csv
-    python rotation_persistence.py --csv PATH
-    python rotation_persistence.py --min-n 40 # transitions needed to trust a pair
+Prints two tables -- all data, and the most recent 12 months -- each with the
+hit rate, sample size, a rough 95% CI, and a verdict vs a 50% coin flip.
+
+    python rotation_persistence.py                      # ./rotation_history.csv
+    python rotation_persistence.py --csv rotation_backfill.csv
+    python rotation_persistence.py --csv rotation_backfill.csv --min-n 100
 """
 
 import os
 import csv
 import math
 import argparse
+from datetime import date, timedelta
 from collections import defaultdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CSV = os.path.join(HERE, "rotation_history.csv")
+MAX_GAP_DAYS = 4   # Fri->Tue over a Monday holiday is 4; anything longer is a real gap
 
 
 def load(path):
-    """pair -> [(date, lead), ...] sorted by date."""
+    """Return (by_pair, legs). by_pair: pair -> [(date, lead)] sorted by date,
+    excluding provisional intraday rows. legs: pair -> set of tickers."""
     by_pair = defaultdict(list)
+    legs = defaultdict(set)
     with open(path, newline="", encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
-            if row.get("pair") and row.get("date"):
-                by_pair[row["pair"]].append((row["date"], row.get("lead", "")))
+            if not row.get("pair") or not row.get("date"):
+                continue
+            if row.get("source") == "live@intraday":   # not a settled close
+                continue
+            by_pair[row["pair"]].append((row["date"], row.get("lead", "")))
+            for k in ("leg_a", "leg_b"):
+                if row.get(k):
+                    legs[row["pair"]].add(row[k])
     for pair in by_pair:
         by_pair[pair].sort(key=lambda t: t[0])
-    return by_pair
+    return by_pair, legs
 
 
-def analyze(seq):
-    """seq=[(date,lead),...] -> (hits, transitions, days, flats)."""
-    days = len(seq)
-    flats = sum(1 for _, lead in seq if lead == "flat")
-    hits = trans = 0
-    for (_, l0), (_, l1) in zip(seq, seq[1:]):
+def transitions(seq):
+    """seq=[(date,lead)] sorted -> (hits, n, gaps_skipped). Consecutive trading
+    days only; flat days excluded."""
+    hits = n = gaps = 0
+    for (d0, l0), (d1, l1) in zip(seq, seq[1:]):
+        delta = (date.fromisoformat(d1) - date.fromisoformat(d0)).days
+        if delta <= 0:
+            continue
+        if delta > MAX_GAP_DAYS:    # a trading day (or more) is missing between them
+            gaps += 1
+            continue
         if l0 == "flat" or l1 == "flat" or not l0 or not l1:
             continue
-        trans += 1
+        n += 1
         if l0 == l1:
             hits += 1
-    return hits, trans, days, flats
+    return hits, n, gaps
 
 
 def wald_ci(hits, n):
-    """95% confidence interval for a proportion (rough; Wald)."""
     if n == 0:
         return (None, None)
     p = hits / n
@@ -59,62 +78,76 @@ def wald_ci(hits, n):
     return (max(0.0, p - half), min(1.0, p + half))
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Day-to-day rotation leadership persistence")
-    ap.add_argument("--csv", default=DEFAULT_CSV, help="path to rotation_history.csv")
-    ap.add_argument("--min-n", type=int, default=30,
-                    help="non-flat transitions needed before a pair is worth trusting (default 30)")
-    args = ap.parse_args()
-
-    if not os.path.exists(args.csv):
-        print(f"No data yet at {args.csv}.")
-        print("Run the dashboard on a few trading days first -- it appends one row per pair per day.")
-        return
-    by_pair = load(args.csv)
-    if not by_pair:
-        print("rotation_history.csv has no rows yet.")
-        return
-
-    print(f"{'Pair':24}{'hit rate':>9}{'n':>5}{'days':>6}{'flat':>6}   {'95% CI':>12}   verdict")
-    print("-" * 92)
-    tot_hits = tot_trans = 0
+def print_table(by_pair, title, min_n):
+    print(f"\n{title}")
+    print(f"{'Pair':24}{'hit%':>7}{'n':>5}{'days':>6}{'flat':>5}{'gap':>5}   {'95% CI':>11}  verdict")
+    print("-" * 94)
+    th = tt = 0
     for pair in sorted(by_pair):
-        hits, trans, days, flats = analyze(by_pair[pair])
-        tot_hits += hits
-        tot_trans += trans
-        if trans == 0:
-            print(f"{pair:24}{'--':>9}{trans:5}{days:6}{flats:6}   {'--':>12}   no non-flat transitions yet")
+        seq = by_pair[pair]
+        days = len(seq)
+        flats = sum(1 for _, l in seq if l == "flat")
+        hits, n, gaps = transitions(seq)
+        th += hits
+        tt += n
+        if n == 0:
+            print(f"{pair:24}{'--':>7}{0:5}{days:6}{flats:5}{gaps:5}   {'--':>11}  not enough data")
             continue
-        rate = hits / trans
-        lo, hi = wald_ci(hits, trans)
-        if trans < args.min_n:
-            verdict = f"too few (need ~{args.min_n}+)"
+        rate = hits / n
+        lo, hi = wald_ci(hits, n)
+        if n < min_n:
+            verdict = f"too few (need ~{min_n}+)"
         elif lo > 0.5:
             verdict = "persists > 50% (95%)"
         elif hi < 0.5:
             verdict = "flips < 50% (95%)"
         else:
-            verdict = "indistinguishable from 50%"
-        ci = f"[{lo*100:3.0f},{hi*100:3.0f}]%"
-        print(f"{pair:24}{rate*100:8.1f}%{trans:5}{days:6}{flats:6}   {ci:>12}   {verdict}")
+            verdict = "~50% (no signal)"
+        print(f"{pair:24}{rate*100:6.1f}%{n:5}{days:6}{flats:5}{gaps:5}   "
+              f"[{lo*100:3.0f},{hi*100:3.0f}]%  {verdict}")
+    print("-" * 94)
+    if tt:
+        print(f"{'ALL PAIRS (pooled)':24}{th/tt*100:6.1f}%{tt:5}   -- pairs aren't independent (see note)")
 
-    print("-" * 92)
-    if tot_trans:
-        print(f"{'ALL PAIRS (pooled)':24}{tot_hits/tot_trans*100:8.1f}%{tot_trans:5}"
-              f"   -- pairs aren't independent; a rough guide only")
 
-    maxdays = max(len(v) for v in by_pair.values())
-    print()
-    print("How many days before this means anything")
-    print("  Null = a coin flip (50% -> leadership has no day-to-day memory). The 95%")
-    print("  margin on a hit rate is about 1/sqrt(n) over n non-flat transitions:")
-    print("     n= 30 -> +-18pp    n= 50 -> +-14pp    n=100 -> +-10pp    n=400 -> +-5pp")
-    print("  So ~30 transitions (about 6 weeks of trading days) is the minimum worth a")
-    print("  glance; ~100 (about 5 months) gives a usable +-10pp estimate. Flat days")
-    print("  don't count, so you'll need somewhat more calendar days than that. And with")
-    print("  7 pairs tested at once, one will clear 50% by chance -- trust a result only")
-    print("  once it holds as more data comes in, not the first pair that crosses the line.")
-    print(f"  You currently have up to {maxdays} recorded day(s) per pair.")
+def main():
+    ap = argparse.ArgumentParser(description="Day-to-day rotation leadership persistence")
+    ap.add_argument("--csv", default=DEFAULT_CSV, help="rotation CSV to analyze")
+    ap.add_argument("--min-n", type=int, default=30,
+                    help="non-flat transitions needed before a pair is trustworthy (default 30)")
+    args = ap.parse_args()
+
+    if not os.path.exists(args.csv):
+        print(f"No data at {args.csv}.")
+        print("Run rotation_backfill.py (history) or the dashboard for a few trading days first.")
+        return
+    by_pair, legs = load(args.csv)
+    if not by_pair:
+        print(f"{args.csv} has no usable (settled) rows yet.")
+        return
+
+    all_dates = sorted(d for seq in by_pair.values() for d, _ in seq)
+    span = f"{all_dates[0]} .. {all_dates[-1]}" if all_dates else "(empty)"
+    print(f"Source: {os.path.basename(args.csv)}   span: {span}")
+
+    print_table(by_pair, f"ALL DATA  ({span})", args.min_n)
+
+    cutoff = (date.today() - timedelta(days=365)).isoformat()
+    recent = {p: [(d, l) for (d, l) in seq if d >= cutoff] for p, seq in by_pair.items()}
+    recent = {p: s for p, s in recent.items() if s}
+    print_table(recent, f"MOST RECENT 12 MONTHS  (since {cutoff})", args.min_n)
+
+    spy_pairs = sorted(p for p, lg in legs.items() if "SPY" in lg)
+    print("\nNotes")
+    if spy_pairs:
+        print("  * Not independent: these pairs all use SPY as a leg, so they move together")
+        print("    and shouldn't be counted as separate confirmations --")
+        print("      " + ", ".join(spy_pairs))
+    print("  * Null is a coin flip (50% = no day-to-day memory). 95% margin ~= 1/sqrt(n):")
+    print("      n=30 -> +-18pp   n=50 -> +-14pp   n=100 -> +-10pp   n=400 -> +-5pp.")
+    print("    ~30 transitions (~6 weeks) is the minimum to glance at; ~100 (~5 months)")
+    print("    for a usable +-10pp read. With 7 pairs, one will cross 50% by chance --")
+    print("    trust a result only once it holds as more data arrives.")
 
 
 if __name__ == "__main__":
