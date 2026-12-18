@@ -3,6 +3,9 @@ etf_dashboard.html
 # runtime files (daemon pid + stop request)
 etf_dashboard.pid
 etf_dashboard.stop
+# accumulating local data log (the only copy -- not regenerable; back it up)
+rotation_history.csv
+rotation_history.csv.tmp
 venv/
 __pycache__/
 *.pyc

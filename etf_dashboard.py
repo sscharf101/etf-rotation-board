@@ -23,6 +23,7 @@ Usage:
 
 import os
 import sys
+import csv
 import time
 import atexit
 import argparse
@@ -41,6 +42,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT_HTML = os.path.join(HERE, "etf_dashboard.html")
 STOP_FILE = os.path.join(HERE, "etf_dashboard.stop")  # stop_dashboard asks us to quit by creating this
 PID_FILE = os.path.join(HERE, "etf_dashboard.pid")    # our pid, so the stopper can confirm/force exit
+ROTATION_CSV = os.path.join(HERE, "rotation_history.csv")  # daily closing reads (spreads + labels only)
+ROTATION_FIELDS = ["date", "pair", "leg_a", "leg_b", "spread", "lead"]
 REFRESH_SECONDS = 60
 INTRADAY_INTERVAL = "5m"   # sparkline resolution: "1m","2m","5m"...
 ROTATION_FLAT_THRESHOLD = 0.10  # |A% - B%| below this reads "flat", not a signal
@@ -250,28 +253,83 @@ def fmt_price(p):
     return "--" if p is None else f"{p:,.2f}"
 
 
-def build_rotation_read(q):
-    items = []
+def rotation_rows(q):
+    """Structured closing-read rows -- one per spread that has data.
+
+    Stores only the SPREAD (A% - B%) and the leader, never the raw per-leg
+    prices/percentages. 'lead' is the leading ticker, or 'flat'.
+    """
+    rows = []
     for label, a, b, a_text, b_text in SPREADS:
         qa, qb = q.get(a), q.get(b)
         if not qa or not qb or qa["pct"] is None or qb["pct"] is None:
             continue
         spread = qa["pct"] - qb["pct"]
         if abs(spread) < ROTATION_FLAT_THRESHOLD:
-            lead, cls = "flat", "flat"   # too small to read as rotation
+            lead, cls, text = "flat", "flat", "flat"   # too small to read as rotation
         elif spread >= 0:
-            lead, cls = a_text, "up"
+            lead, cls, text = a, "up", a_text
         else:
-            lead, cls = b_text, "down"
+            lead, cls, text = b, "down", b_text
+        rows.append({"label": label, "a": a, "b": b, "spread": spread,
+                     "lead": lead, "cls": cls, "text": text})
+    return rows
+
+
+def build_rotation_read(q):
+    items = []
+    for r in rotation_rows(q):
+        qa, qb = q[r["a"]], q[r["b"]]
         items.append(
-            f'<div class="spread"><span class="sp-label">{label}</span>'
-            f'<span class="sp-read {cls}">{lead}</span>'
-            f'<span class="sp-num">{a} {fmt_pct(qa["pct"])} &nbsp;vs&nbsp; '
-            f'{b} {fmt_pct(qb["pct"])} &nbsp;<b>({spread:+.2f})</b></span></div>'
+            f'<div class="spread"><span class="sp-label">{r["label"]}</span>'
+            f'<span class="sp-read {r["cls"]}">{r["text"]}</span>'
+            f'<span class="sp-num">{r["a"]} {fmt_pct(qa["pct"])} &nbsp;vs&nbsp; '
+            f'{r["b"]} {fmt_pct(qb["pct"])} &nbsp;<b>({r["spread"]:+.2f})</b></span></div>'
         )
     if not items:
         return ""
     return '<div class="rotation"><h2>Rotation read</h2>' + "".join(items) + "</div>"
+
+
+def _is_trading_day(now):
+    return now.weekday() < 5 and now.strftime("%Y-%m-%d") not in US_MARKET_HOLIDAYS
+
+
+def record_rotation_history(q):
+    """Upsert today's CLOSING rotation reads into ROTATION_CSV: one row per pair
+    per trading day (date, pair, legs, spread, leading ticker). Called on each
+    refresh on trading days, so the row settles at the day's closing read.
+    Stores only spreads and leader labels -- never Yahoo price data."""
+    now = datetime.now(ET) if ET else datetime.now()
+    if not _is_trading_day(now):
+        return
+    rows = rotation_rows(q)
+    if not rows:
+        return
+    today = now.strftime("%Y-%m-%d")
+    todays = {
+        r["label"]: {"date": today, "pair": r["label"], "leg_a": r["a"],
+                     "leg_b": r["b"], "spread": f'{r["spread"]:.4f}', "lead": r["lead"]}
+        for r in rows
+    }
+    # keep every earlier row; drop today's rows for the pairs we're rewriting
+    kept = []
+    if os.path.exists(ROTATION_CSV):
+        try:
+            with open(ROTATION_CSV, newline="", encoding="utf-8") as fh:
+                for row in csv.DictReader(fh):
+                    if not (row.get("date") == today and row.get("pair") in todays):
+                        kept.append(row)
+        except Exception:  # noqa: BLE001
+            kept = []
+    kept.extend(todays.values())
+    tmp = ROTATION_CSV + ".tmp"
+    with open(tmp, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=ROTATION_FIELDS)
+        w.writeheader()
+        for row in kept:
+            w.writerow({k: row.get(k, "") for k in ROTATION_FIELDS})
+    os.replace(tmp, ROTATION_CSV)
 
 
 def build_tile(sym, label, rec):
@@ -400,6 +458,11 @@ def refresh_once(symbols):
         print("  ! no quotes returned; keeping the last good page")
         return
     write_atomic(OUT_HTML, build_html(q))
+    if got:
+        try:
+            record_rotation_history(q)
+        except Exception as e:  # noqa: BLE001
+            print(f"  ! rotation history not saved: {e}")
     spk = sum(1 for s in symbols if q.get(s, {}).get("series"))
     stamp = datetime.now(ET).strftime("%H:%M:%S") if ET else datetime.now().strftime("%H:%M:%S")
     print(f"[{stamp}] wrote {OUT_HTML}  ({got}/{len(symbols)} quotes, {spk} sparklines)")
